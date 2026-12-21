@@ -4,6 +4,7 @@
  * Deterministic frame-by-frame headless renderer -> H.264 MP4, Animated WebP preview, and WebP poster.
  */
 
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -144,7 +145,8 @@ export async function renderExplainer({
       const informar = () => {
         const pct = feitos / totalFrames, gasto = (Date.now() - inicio) / 1000;
         const falta = pct > 0.01 ? gasto / pct - gasto : null;
-        const fase = `Renderizando ${Math.round(pct * 100)}% (${Math.round(feitos / fps)} de ${Math.round(totalFrames / fps)} s de vídeo)` + (falta !== null ? ` · faltam ~${fmtMin(falta)}` : "");
+        const fase = `Renderizando ${Math.round(pct * 100)}% (${Math.round(feitos / fps)} de ${Math.round(totalFrames / fps)} s de vídeo)` +
+          (reaproveitados ? ` · ${reaproveitados} trecho(s) reaproveitado(s)` : "") + (falta !== null ? ` · faltam ~${fmtMin(falta)}` : "");
         if (statusPath) {
           try { fs.writeFileSync(statusPath + ".tmp", JSON.stringify({ render_phase: fase, render_progress: pct })); fs.renameSync(statusPath + ".tmp", statusPath); } catch { /* a Vila lê de novo em 2 s */ }
         }
@@ -152,7 +154,47 @@ export async function renderExplainer({
       };
       const relogio = setInterval(() => { const f = informar(); if (!statusPath) console.error(f); }, statusPath ? 2000 : 15000);
 
-      const renderRange = (p, from, to, out) => new Promise((resolve, reject) => {
+      // Captura direta pelo protocolo do Chrome em JPEG 85 (medido: ~7% mais rápida que page.screenshot em JPEG 92;
+      // o vídeo é recomprimido pelo encoder de qualquer jeito). Se o protocolo falhar, volta ao screenshot normal.
+      const JPEG_Q = 85;
+      const cdps = new Map();
+      const capture = async (p) => {
+        let s = cdps.get(p);
+        if (s === undefined) { s = await p.context().newCDPSession(p).catch(() => null); cdps.set(p, s); }
+        if (s) {
+          try {
+            const { data } = await s.send("Page.captureScreenshot", { format: "jpeg", quality: JPEG_Q, optimizeForSpeed: true });
+            return Buffer.from(data, "base64");
+          } catch { cdps.set(p, null); }
+        }
+        return p.screenshot({ type: "jpeg", quality: JPEG_Q });
+      };
+      const hash = (buf) => crypto.createHash("sha1").update(buf).digest("hex").slice(0, 16);
+
+      // Trechos de 20 s. Cada trecho renderizado fica guardado junto com a "impressão digital" de 1 a cada 3 quadros
+      // (a página é determinística: medido 120/120 quadros iguais, inclusive pulando). No render seguinte, um trecho cujos
+      // quadros-amostra saem iguais é reaproveitado sem renderizar de novo; só o que mudou é refeito.
+      // shortcut: uma mudança que dure menos de 3 quadros (0,1 s) entre duas amostras passa despercebida; baixe PASSO se isso importar.
+      const SEG = fps * 20, PASSO = 3;
+      const amostra = (f, from, to) => (f - from) % PASSO === 0 || f === to - 1;
+      const htmlDir = path.dirname(resolved.absHtml);
+      const chave = crypto.createHash("sha1").update(JSON.stringify([resolved.absHtml, resolved.extraQuery, viewW, viewH, fps, startTime, JPEG_Q, encodeArgs("x")])).digest("hex").slice(0, 10);
+      const cacheDir = vila ? path.join(htmlDir, `.render-cache-${chave}`) : fs.mkdtempSync(path.join(path.dirname(absOut), ".partes-"));
+      if (vila) {
+        fs.mkdirSync(cacheDir, { recursive: true });
+        // trechos de outro formato (tamanho/fps/encoder) e pedaços de renders antigos interrompidos não servem mais
+        for (const d of fs.readdirSync(htmlDir)) if (d.startsWith(".render-cache-") && path.join(htmlDir, d) !== cacheDir) fs.rmSync(path.join(htmlDir, d), { recursive: true, force: true });
+        for (const dir of new Set([path.dirname(absOut), path.join(htmlDir, "_tmp")])) {
+          try {
+            for (const d of fs.readdirSync(dir)) {
+              const pd = path.join(dir, d);
+              if (d.startsWith(".partes-") && Date.now() - fs.statSync(pd).mtimeMs > 10 * 60 * 1000) fs.rmSync(pd, { recursive: true, force: true });
+            }
+          } catch { /* pasta não existe */ }
+        }
+      }
+
+      const renderRange = (p, from, to, out, hs = []) => new Promise((resolve, reject) => {
         const ff = spawn("ffmpeg", encodeArgs(out), { stdio: ["pipe", "ignore", "pipe"] });
         let errLog = "";
         ff.stderr.on("data", (d) => (errLog = (errLog + d.toString()).slice(-4000)));
@@ -165,7 +207,8 @@ export async function renderExplainer({
           try {
             for (let f = from; f < to; f++) {
               await p.evaluate((sec) => window.seekTo(sec), startTime + f / fps);
-              const buf = await p.screenshot({ type: "jpeg", quality: 92 });
+              const buf = await capture(p);
+              if (amostra(f, from, to)) hs.push(hash(buf));
               if (!ff.stdin.write(buf)) await new Promise((r) => ff.stdin.once("drain", r));
               feitos++;
             }
@@ -177,34 +220,60 @@ export async function renderExplainer({
         })();
       });
 
-      // Render em paralelo: o vídeo é dividido em pedaços seguidos, cada um no seu Chrome e no seu ffmpeg, e no fim os pedaços
-      // são juntados sem recodificar. SEMPRE 4 pedaços (pedaços de no mínimo 10 s; vídeos curtos usam menos): a Vila roda até
-      // 2 renders juntos e uma GeForce aceita 8 sessões NVENC, 2 x 4 = 8. Medido: 60 s de vídeo em 91 s -> 35 s.
-      // Não aceita mais EXPLAINER_WORKERS: um render do Editor saiu com 2 pedaços e levou o dobro do tempo.
-      const workers = Math.max(1, Math.min(4, Math.floor(totalFrames / (fps * 10)) || 1));
-      try {
-      if (workers === 1) {
-        await renderRange(page, 0, totalFrames, tmpSilent);
-      } else {
-        const partDir = fs.mkdtempSync(path.join(path.dirname(absOut), ".partes-"));
-        try {
-          const per = Math.ceil(totalFrames / workers);
-          const parts = [];
-          for (let i = 0; i < workers; i++) {
-            const from = i * per, to = Math.min(totalFrames, from + per);
-            if (from < to) parts.push({ from, to, out: path.join(partDir, `parte-${String(i).padStart(2, "0")}.mp4`) });
+      // Um trecho: reaproveita o guardado se as amostras saírem iguais; senão renderiza e guarda (manifesto só depois do vídeo).
+      let reaproveitados = 0;
+      const fazerTrecho = async (p, sg) => {
+        const base = path.join(cacheDir, `seg-${String(sg.i).padStart(4, "0")}`), man = base + ".json";
+        sg.out = base + ".mp4";
+        let ant = null;
+        try { ant = JSON.parse(fs.readFileSync(man, "utf8")); } catch { /* sem trecho guardado */ }
+        if (ant && ant.from === sg.from && ant.to === sg.to && fs.existsSync(sg.out)) {
+          let k = 0, contados = 0, igual = true;
+          for (let f = sg.from; f < sg.to && igual; f++) {
+            if (!amostra(f, sg.from, sg.to)) continue;
+            await p.evaluate((sec) => window.seekTo(sec), startTime + f / fps);
+            igual = hash(await capture(p)) === ant.h[k++];
+            if (igual) { feitos += PASSO; contados += PASSO; }
           }
-          const pages = [page, ...(await Promise.all(parts.slice(1).map(() => openPage(true))))];
-          await Promise.all(parts.map((pt, i) => renderRange(pages[i], pt.from, pt.to, pt.out)));
-          const list = path.join(partDir, "lista.txt");
-          fs.writeFileSync(list, parts.map((pt) => `file '${pt.out.replace(/\\/g, "/").replace(/'/g, "'\\''")}'`).join("\n"));
-          execFileSync("ffmpeg", ["-y", "-f", "concat", "-safe", "0", "-i", list, "-c", "copy", "-movflags", "+faststart", tmpSilent],
-            { stdio: "ignore" });
-        } finally {
-          fs.rmSync(partDir, { recursive: true, force: true });
+          feitos -= contados;
+          if (igual && k === ant.h.length) { feitos += sg.to - sg.from; reaproveitados++; return; }
         }
-      }
+        try { fs.unlinkSync(man); } catch { /* não havia */ }
+        const hs = [], tmp = base + ".novo.mp4";
+        await renderRange(p, sg.from, sg.to, tmp, hs);
+        fs.renameSync(tmp, sg.out);
+        fs.writeFileSync(man, JSON.stringify({ from: sg.from, to: sg.to, h: hs }));
+      };
+
+      // Render em paralelo: 4 Chromes (cada um com a sua aba e o seu ffmpeg) vão pegando os trechos em ordem, e no fim os
+      // trechos são juntados sem recodificar. 4 de cada vez: a Vila roda até 2 renders juntos e uma GeForce aceita 8 sessões
+      // NVENC, 2 x 4 = 8. Medido: 60 s de vídeo em 91 s -> 35 s.
+      const segs = [];
+      for (let i = 0, f = 0; f < totalFrames; i++, f += SEG) segs.push({ i, from: f, to: Math.min(totalFrames, f + SEG) });
+      const workers = Math.min(4, segs.length);
+      try {
+        const pages = [page, ...(await Promise.all(Array.from({ length: workers - 1 }, () => openPage(true))))];
+        let prox = 0, erro = null;
+        await Promise.all(pages.map(async (p) => {
+          while (prox < segs.length && !erro) {
+            try { await fazerTrecho(p, segs[prox++]); } catch (e) { erro = erro || e; }
+          }
+        }));
+        if (erro) throw erro;
+        const list = path.join(cacheDir, `lista-${process.pid}.txt`);
+        fs.writeFileSync(list, segs.map((sg) => `file '${sg.out.replace(/\\/g, "/").replace(/'/g, "'\\''")}'`).join("\n"));
+        execFileSync("ffmpeg", ["-y", "-f", "concat", "-safe", "0", "-i", list, "-c", "copy", "-movflags", "+faststart", tmpSilent],
+          { stdio: "ignore" });
+        fs.unlinkSync(list);
+        if (vila) {   // trechos além do fim (o vídeo ficou mais curto) não servem mais
+          for (const d of fs.readdirSync(cacheDir)) {
+            const m = d.match(/^seg-(\d+)\./);
+            if (m && Number(m[1]) >= segs.length) fs.rmSync(path.join(cacheDir, d), { force: true });
+          }
+        }
+        console.error(`Render: ${reaproveitados} de ${segs.length} trechos de 20 s reaproveitados do render anterior; ${segs.length - reaproveitados} renderizados.`);
       } finally {
+        if (!vila) fs.rmSync(cacheDir, { recursive: true, force: true });
         clearInterval(relogio);
         if (feitos >= totalFrames) informar();
       }
