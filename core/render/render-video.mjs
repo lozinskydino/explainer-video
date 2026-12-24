@@ -11,6 +11,7 @@ import path from "node:path";
 import { spawn, execFileSync } from "node:child_process";
 import { startStaticServer, REPO_ROOT, isDirectCliRun, resolvePythonBin } from "./server.mjs";
 import { launchHeadlessBrowser, resolveTargetUrl } from "./browser.mjs";
+import { impressaoDaCena, medirVideo, nomeDoTrecho, renderDireto } from "./captura-direta.mjs";
 
 export async function renderExplainer({
   target,
@@ -45,7 +46,7 @@ export async function renderExplainer({
   try {
     const extraQ = resolved.extraQuery ? `&${resolved.extraQuery}` : "";
     const fullUrl = `${srv.baseUrl}${resolved.urlPath}?aspect=${encodeURIComponent(normAspect)}&capture=1${extraQ}`;
-    const contexts = [];
+    const contexts = [], pedidos = new Set();   // pedidos: tudo o que a cena carregou (impressão digital da captura direta)
     // Cada trabalhador do render paralelo tem a sua própria aba (contexto isolado) com a cena carregada.
     const extraBrowsers = [];
     const openPage = async (own = false) => {
@@ -55,13 +56,14 @@ export async function renderExplainer({
       const ctx = await b.newContext({ viewport: { width: baseW, height: baseH }, deviceScaleFactor: scale });
       contexts.push(ctx);
       const p = await ctx.newPage();
+      p.on("request", (q) => pedidos.add(q.url()));
       await p.goto(fullUrl, { waitUntil: "networkidle", timeout: 30000 });
       await p.waitForFunction(() => window.READY === true && typeof window.seekTo === "function", null, { timeout: 15000 });
       return p;
     };
     const page = await openPage();
     const context = { close: async () => {
-      for (const c of contexts) await c.close();
+      for (const c of contexts) await c.close().catch(() => {});
       for (const b of extraBrowsers) await b.close();
     } };
 
@@ -183,7 +185,7 @@ export async function renderExplainer({
       if (vila) {
         fs.mkdirSync(cacheDir, { recursive: true });
         // trechos de outro formato (tamanho/fps/encoder) e pedaços de renders antigos interrompidos não servem mais
-        for (const d of fs.readdirSync(htmlDir)) if (d.startsWith(".render-cache-") && path.join(htmlDir, d) !== cacheDir) fs.rmSync(path.join(htmlDir, d), { recursive: true, force: true });
+        for (const d of fs.readdirSync(htmlDir)) if (d.startsWith(".render-cache-") && !d.startsWith(".render-cache-direto-") && path.join(htmlDir, d) !== cacheDir) fs.rmSync(path.join(htmlDir, d), { recursive: true, force: true });
         for (const dir of new Set([path.dirname(absOut), path.join(htmlDir, "_tmp")])) {
           try {
             for (const d of fs.readdirSync(dir)) {
@@ -248,30 +250,85 @@ export async function renderExplainer({
       // Render em paralelo: 4 Chromes (cada um com a sua aba e o seu ffmpeg) vão pegando os trechos em ordem, e no fim os
       // trechos são juntados sem recodificar. 4 de cada vez: a Vila roda até 2 renders juntos e uma GeForce aceita 8 sessões
       // NVENC, 2 x 4 = 8. Medido: 60 s de vídeo em 91 s -> 35 s.
-      const segs = [];
-      for (let i = 0, f = 0; f < totalFrames; i++, f += SEG) segs.push({ i, from: f, to: Math.min(totalFrames, f + SEG) });
-      const workers = Math.min(4, segs.length);
-      try {
-        const pages = [page, ...(await Promise.all(Array.from({ length: workers - 1 }, () => openPage(true))))];
-        let prox = 0, erro = null;
-        await Promise.all(pages.map(async (p) => {
-          while (prox < segs.length && !erro) {
-            try { await fazerTrecho(p, segs[prox++]); } catch (e) { erro = erro || e; }
-          }
-        }));
-        if (erro) throw erro;
-        const list = path.join(cacheDir, `lista-${process.pid}.txt`);
-        fs.writeFileSync(list, segs.map((sg) => `file '${sg.out.replace(/\\/g, "/").replace(/'/g, "'\\''")}'`).join("\n"));
+      const juntar = (arquivos, dir) => {
+        const list = path.join(dir, `lista-${process.pid}.txt`);
+        fs.writeFileSync(list, arquivos.map((a) => `file '${a.replace(/\\/g, "/").replace(/'/g, "'\\''")}'`).join("\n"));
         execFileSync("ffmpeg", ["-y", "-f", "concat", "-safe", "0", "-i", list, "-c", "copy", "-movflags", "+faststart", tmpSilent],
           { stdio: "ignore" });
         fs.unlinkSync(list);
-        if (vila) {   // trechos além do fim (o vídeo ficou mais curto) não servem mais
-          for (const d of fs.readdirSync(cacheDir)) {
-            const m = d.match(/^seg-(\d+)\./);
-            if (m && Number(m[1]) >= segs.length) fs.rmSync(path.join(cacheDir, d), { force: true });
-          }
+      };
+      const segs = [];
+      for (let i = 0, f = 0; f < totalFrames; i++, f += SEG) segs.push({ i, from: f, to: Math.min(totalFrames, f + SEG) });
+      const workers = Math.min(4, segs.length);
+
+      // Captura direta (só na Vila; VILA_CAPTURA=foto desliga). Trechos prontos valem enquanto nenhum arquivo da cena mudar, então
+      // mudar só o som ou retomar um render interrompido não refaz imagem. Conferir quadro a quadro custaria o mesmo que refazer.
+      const limparDiretos = (menos) => {
+        for (const d of fs.readdirSync(htmlDir)) if (d.startsWith(".render-cache-direto-") && path.join(htmlDir, d) !== menos) fs.rmSync(path.join(htmlDir, d), { recursive: true, force: true });
+      };
+      const capturaDireta = async () => {
+        const marca = await impressaoDaCena(pedidos), carregados = new Set(pedidos);
+        const id = crypto.createHash("sha1").update(JSON.stringify([marca || crypto.randomUUID(), resolved.extraQuery, viewW, viewH, fps, startTime, browser.version()])).digest("hex").slice(0, 10);
+        const dir = path.join(htmlDir, `.render-cache-direto-${id}`);
+        fs.mkdirSync(dir, { recursive: true });
+        limparDiretos(dir);
+        const fila = segs.filter((sg) => !fs.existsSync(nomeDoTrecho(dir, sg)));
+        reaproveitados = segs.length - fila.length;
+        feitos = segs.filter((sg) => !fila.includes(sg)).reduce((n, sg) => n + sg.to - sg.from, 0);
+        let prox = 0, erro = null;
+        const trabalhar = async (abrir) => {
+          try {
+            const p = await abrir;
+            while (prox < fila.length && !erro) {
+              const sg = fila[prox++], pronto = nomeDoTrecho(dir, sg), tmp = pronto.replace(/\.mp4$/, ".novo.mp4");
+              await renderDireto(p, { from: sg.from, to: sg.to, out: tmp, W: viewW, H: viewH, fps, startTime, avancou: (n) => (feitos += n) });
+              fs.renameSync(tmp, pronto);
+            }
+          } catch (e) { erro = erro || e; }
+        };
+        await Promise.all(Array.from({ length: Math.min(4, fila.length) }, (_, k) => trabalhar(k ? openPage(true) : page)));
+        if (erro) throw erro;
+        juntar(segs.map((sg) => nomeDoTrecho(dir, sg)), dir);
+        const m = medirVideo(tmpSilent);
+        if (m.quadros !== totalFrames || Math.abs(m.duracao - totalFrames / fps) > 0.05) throw new Error(`o vídeo saiu com ${m.quadros} quadros e ${m.duracao} s`);
+        // A cena buscou arquivo novo no meio do render: a impressão digital não o cobre, então nada fica guardado.
+        if (!marca || [...pedidos].some((u) => !carregados.has(u))) fs.rmSync(dir, { recursive: true, force: true });
+        else for (const d of fs.readdirSync(dir)) if (!segs.some((sg) => nomeDoTrecho(dir, sg) === path.join(dir, d))) fs.rmSync(path.join(dir, d), { force: true });
+        fs.rmSync(cacheDir, { recursive: true, force: true });   // os trechos da captura por foto não servem mais
+        console.error(`Render (captura direta): ${reaproveitados} de ${segs.length} trechos de 20 s reaproveitados do render anterior; ${fila.length} renderizados.`);
+      };
+      let direto = false, primeira = page;
+      if (vila && process.env.VILA_CAPTURA !== "foto" && viewW % 4 === 0 && viewH % 2 === 0) {
+        try {
+          await capturaDireta();
+          direto = true;
+        } catch (e) {
+          console.error(`Captura direta não serviu (${e.message.split("\n")[0]}). Refazendo pela captura por foto.`);
+          feitos = 0; reaproveitados = 0;
+          for (const b of extraBrowsers.splice(0)) await b.close().catch(() => {});
+          limparDiretos();
+          primeira = await openPage(true);
         }
-        console.error(`Render: ${reaproveitados} de ${segs.length} trechos de 20 s reaproveitados do render anterior; ${segs.length - reaproveitados} renderizados.`);
+      }
+      try {
+        if (!direto) {
+          const pages = [primeira, ...(await Promise.all(Array.from({ length: workers - 1 }, () => openPage(true))))];
+          let prox = 0, erro = null;
+          await Promise.all(pages.map(async (p) => {
+            while (prox < segs.length && !erro) {
+              try { await fazerTrecho(p, segs[prox++]); } catch (e) { erro = erro || e; }
+            }
+          }));
+          if (erro) throw erro;
+          juntar(segs.map((sg) => sg.out), cacheDir);
+          if (vila) {   // trechos além do fim (o vídeo ficou mais curto) não servem mais
+            for (const d of fs.readdirSync(cacheDir)) {
+              const m = d.match(/^seg-(\d+)\./);
+              if (m && Number(m[1]) >= segs.length) fs.rmSync(path.join(cacheDir, d), { force: true });
+            }
+          }
+          console.error(`Render: ${reaproveitados} de ${segs.length} trechos de 20 s reaproveitados do render anterior; ${segs.length - reaproveitados} renderizados.`);
+        }
       } finally {
         if (!vila) fs.rmSync(cacheDir, { recursive: true, force: true });
         clearInterval(relogio);
